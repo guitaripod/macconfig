@@ -206,7 +206,11 @@ list_apps() {
 
 case "${1:-}" in
   _build) shift; require_udid; build_one "$1" ;;
-  open) boot; open -a Simulator --args -CurrentDeviceUDID "$UDID"; echo "$SIM_NAME is running ($UDID)" ;;
+  open)
+    boot
+    open "$(xcode-select -p)/Applications/Simulator.app" --args -CurrentDeviceUDID "$UDID"
+    echo "$SIM_NAME is running ($UDID)"
+    ;;
   refresh) shift; refresh "$@" ;;
   list) list_apps ;;
   apps) printf '%s\n' "${APPS[@]}" | cut -d'|' -f1 ;;
