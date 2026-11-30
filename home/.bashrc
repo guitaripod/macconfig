@@ -64,7 +64,8 @@ export PATH="$HOME/.local/bin:$PATH"
 
 # SDK configuration for compiling native code (Rust, C++, etc)
 # This ensures non-Apple tools can find system libraries
-export SDKROOT=$(xcrun --sdk macosx --show-sdk-path 2>/dev/null || echo "")
+sdk_path=$(xcrun --sdk macosx --show-sdk-path 2>/dev/null || true)
+[ -d "$sdk_path" ] && export SDKROOT="$sdk_path" || unset SDKROOT
 
 # Set colorful prompt with git info
 PS1='\[\033[32m\]\u@\h\[\033[0m\]:\[\033[34m\]\w\[\033[0m\]$(git_prompt)\$ '
