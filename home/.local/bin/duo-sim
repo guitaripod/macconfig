@@ -208,7 +208,12 @@ case "${1:-}" in
   _build) shift; require_udid; build_one "$1" ;;
   open)
     boot
-    open "$(xcode-select -p)/Applications/Simulator.app" --args -CurrentDeviceUDID "$UDID"
+    dev="$(xcode-select -p)"
+    if [ -d "$dev/Applications/Simulator.app" ]; then
+      open "$dev/Applications/Simulator.app" --args -CurrentDeviceUDID "$UDID"
+    else
+      open "$(dirname "$dev")/Applications/DeviceHub.app"
+    fi
     echo "$SIM_NAME is running ($UDID)"
     ;;
   refresh) shift; refresh "$@" ;;
