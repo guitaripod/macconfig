@@ -67,6 +67,40 @@ repo_path() {
   esac
 }
 
+restart_stale_coredevice() {
+  local pid
+  pid=$(pgrep -u "$(id -u)" -f 'CoreDevice.framework/.*/CoreDeviceService' | head -1)
+  [ -n "$pid" ] || return 0
+  case "$(ps -o etime= -p "$pid" | tr -d ' ')" in
+    *-*) kill "$pid" 2>/dev/null && sleep 2 ;;
+  esac
+}
+
+select_in_devicehub() {
+  local hex
+  hex=$(printf '"%s"' "$UDID" | xxd -p | tr -d '\n')
+  defaults write com.apple.dt.DeviceKit lastSelectedDeviceIdentifier -data "$hex" 2>/dev/null || true
+}
+
+select_device_in_devicehub() {
+  osascript >/dev/null 2>&1 <<'APPLESCRIPT' || true
+with timeout of 5 seconds
+  tell application "System Events" to tell process "DeviceHub"
+    set ol to outline 1 of scroll area 1 of group 1 of splitter group 1 of group 1 of splitter group 1 of group 1 of window 1
+    repeat with r in rows of ol
+      try
+        if (value of static text 1 of UI element 1 of r) is "iPhone Duo" then
+          set selected of r to true
+          perform action "AXPress" of r
+          exit repeat
+        end if
+      end try
+    end repeat
+  end tell
+end timeout
+APPLESCRIPT
+}
+
 boot() {
   require_udid
   xcrun simctl boot "$UDID" 2>/dev/null || true
@@ -208,12 +242,15 @@ case "${1:-}" in
   _build) shift; require_udid; build_one "$1" ;;
   open)
     boot
+    restart_stale_coredevice
+    select_in_devicehub
     dev="$(xcode-select -p)"
     if [ -d "$dev/Applications/Simulator.app" ]; then
       open "$dev/Applications/Simulator.app" --args -CurrentDeviceUDID "$UDID"
     else
       open "$(dirname "$dev")/Applications/DeviceHub.app"
     fi
+    select_device_in_devicehub
     echo "$SIM_NAME is running ($UDID)"
     ;;
   refresh) shift; refresh "$@" ;;
