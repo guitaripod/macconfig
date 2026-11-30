@@ -1,0 +1,227 @@
+#!/bin/bash
+# duo-sim: the iPhone Duo simulator stocked with Marcus's apps, built from source.
+#
+# TestFlight and App Store binaries are device-signed and FairPlay-encrypted, so
+# they cannot run on a simulator. This builds each app from its repo for the
+# simulator instead, so the Duo always carries the whole set.
+#
+#   duo-sim open               boot the Duo and show it
+#   duo-sim refresh [app...]   rebuild and reinstall every app, or the named ones
+#   duo-sim list               what is installed, with versions
+#   duo-sim apps               the app names refresh accepts
+#   duo-sim logs <bundle-id>   launch an app with its log attached
+#   duo-sim reset [app...]     erase the simulator, then install everything
+set -euo pipefail
+
+SIM_NAME="${DUO_SIM_NAME:-iPhone Duo}"
+DEV_ROOT="${DEV_ROOT:-$HOME/Dev}"
+JOBS="${DUO_SIM_JOBS:-3}"
+STATE="${DUO_SIM_STATE:-$HOME/.local/state/duo-sim}"
+STAGING="$STATE/staging"
+LOGFILE="$STATE/refresh.log"
+
+unset SDKROOT DEVELOPER_DIR 2>/dev/null || true
+
+# scheme|repo|project (relative, empty to auto-detect)|generate (gen = xcodegen)
+APPS=(
+  "aotd|app-of-the-dead||"
+  "doublekick|double-kick||"
+  "DreamEater|dream-eater||gen"
+  "Embr|embr||gen"
+  "flaccy|flaccy||gen"
+  "Helia|helia||gen"
+  "LivingDex|living-dex||gen"
+  "MofiOS|master-of-flags||gen"
+  "inventory|master-of-inventory||"
+  "PayDay|pay-day||gen"
+  "Pixie|pixiepocket|iOS/Pixie/Pixie.xcodeproj|"
+  "Psybeam|psybeam||gen"
+  "psywave|psywave||"
+  "solarbeam-ios|solar-beam||gen"
+  "Tailscode|ios/Tailscode||"
+  "CrucibleIOS|ios/Crucible|ios/CrucibleIOS.xcodeproj|gen:ios/project.yml|ios/scripts/generate.sh"
+)
+
+usage() {
+  sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+  exit "${1:-0}"
+}
+
+sim_udid() {
+  xcrun simctl list devices available | awk -v name="$SIM_NAME" -F '[()]' '
+    index($0, "    " name " (") == 1 { print $2; exit }'
+}
+
+require_udid() {
+  UDID="$(sim_udid)"
+  if [ -z "${UDID:-}" ]; then
+    echo "no simulator named '$SIM_NAME' exists" >&2
+    exit 1
+  fi
+}
+
+repo_path() {
+  case "$1" in
+    ios/*) echo "$DEV_ROOT/$1" ;;
+    *) echo "$DEV_ROOT/midgar/apps/$1" ;;
+  esac
+}
+
+boot() {
+  require_udid
+  xcrun simctl boot "$UDID" 2>/dev/null || true
+  xcrun simctl bootstatus "$UDID" -b >/dev/null
+}
+
+spec_path() {
+  local dir="$1" gen="$2"
+  case "$gen" in
+    gen) echo "$dir/project.yml" ;;
+    gen:*) echo "$dir/${gen#gen:}" ;;
+    *) echo "" ;;
+  esac
+}
+
+project_path() {
+  local dir="$1" rel="$2" gen="$3" spec
+  if [ -n "$rel" ]; then
+    echo "$dir/$rel"
+  elif [ -n "$gen" ]; then
+    spec="$(spec_path "$dir" "$gen")"
+    echo "$(dirname "$spec")/$(sed -n 's/^name: *//p' "$spec" | head -1).xcodeproj"
+  else
+    echo "$dir/$(basename "$(ls -d "$dir"/*.xcodeproj | head -1)")"
+  fi
+}
+
+plist_value() {
+  /usr/libexec/PlistBuddy -c "Print :$2" "$1" 2>/dev/null || true
+}
+
+build_one() {
+  local entry="$1" scheme repo rel gen prep dir proj dd log app first_error
+  IFS='|' read -r scheme repo rel gen prep <<<"$entry"
+  dir="$(repo_path "$repo")"
+  proj="$(project_path "$dir" "$rel" "$gen")"
+  dd="$STATE/DerivedData-$scheme"
+  log="$STATE/$scheme.log"
+
+  if [ -n "${prep:-}" ]; then
+    ( cd "$dir" && "./$prep" ) >/dev/null 2>&1
+  elif [ -n "$gen" ]; then
+    xcodegen generate --spec "$(spec_path "$dir" "$gen")" --project "$(dirname "$proj")" >/dev/null 2>&1
+  fi
+  if [ ! -d "$proj" ]; then
+    printf 'FAIL %s no Xcode project %s\n' "$scheme" "$proj"
+    return 1
+  fi
+
+  rm -rf "$dd" "$STAGING/$scheme.app"
+  if ! xcodebuild -project "$proj" -scheme "$scheme" -configuration Release \
+    -destination "platform=iOS Simulator,id=$UDID" \
+    -derivedDataPath "$dd" \
+    CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="-" \
+    AD_HOC_CODE_SIGNING_ALLOWED=YES \
+    -skipMacroValidation -skipPackagePluginValidation \
+    build >"$log" 2>&1; then
+    first_error="$(grep -E '(: error: |xcodebuild: error: )' "$log" | head -1 | sed 's/^.*error: //' | cut -c1-110)"
+    printf 'FAIL %s %s\n' "$scheme" "${first_error:-see $log}"
+    rm -rf "$dd"
+    return 1
+  fi
+
+  app="$(find "$dd/Build/Products/Release-iphonesimulator" -maxdepth 1 -name '*.app' | head -1)"
+  if [ -z "$app" ]; then
+    printf 'FAIL %s no .app product\n' "$scheme"
+    rm -rf "$dd"
+    return 1
+  fi
+  mkdir -p "$STAGING"
+  if ! ditto "$app" "$STAGING/$scheme.app"; then
+    printf 'FAIL %s staging copy\n' "$scheme"
+    rm -rf "$dd"
+    return 1
+  fi
+  rm -rf "$dd"
+  printf 'BUILT %s %s %s\n' "$scheme" \
+    "$(plist_value "$STAGING/$scheme.app/Info.plist" CFBundleShortVersionString)" \
+    "$(plist_value "$STAGING/$scheme.app/Info.plist" CFBundleVersion)"
+}
+
+install_all() {
+  local built="$1" scheme version build app bundle ok=0 total=0
+  boot
+  while read -r tag scheme version build; do
+    [ "$tag" = "BUILT" ] || continue
+    app="$STAGING/$scheme.app"
+    total=$((total + 1))
+    if xcrun simctl install "$UDID" "$app" >"$STATE/$scheme.install.log" 2>&1; then
+      bundle="$(plist_value "$app/Info.plist" CFBundleIdentifier)"
+      printf 'ok    %-14s %-28s %s (%s)\n' "$scheme" "$bundle" "$version" "$build"
+      ok=$((ok + 1))
+    else
+      printf 'FAIL  %-14s install: %s\n' "$scheme" "$(head -1 "$STATE/$scheme.install.log" | cut -c1-110)"
+    fi
+  done <"$built"
+  rm -rf "$STAGING"
+  echo "$ok/$total apps installed on $SIM_NAME"
+  [ "$ok" -eq "$total" ] && [ "$total" -gt 0 ]
+}
+
+refresh() {
+  require_udid
+  mkdir -p "$STATE"
+  : >"$LOGFILE"
+  : >"$STATE/built.tsv"
+
+  local entries=() entry w
+  for entry in "${APPS[@]}"; do
+    if [ "$#" -eq 0 ]; then
+      entries+=("$entry")
+      continue
+    fi
+    for w in "$@"; do
+      case "$entry" in "$w|"*) entries+=("$entry") ;; esac
+    done
+  done
+  if [ "${#entries[@]}" -eq 0 ]; then
+    echo "no app matches $*; try: duo-sim apps" >&2
+    exit 1
+  fi
+
+  echo "Building ${#entries[@]} app(s) for $SIM_NAME, $JOBS at a time"
+  printf '%s\n' "${entries[@]}" | xargs -P "$JOBS" -I{} "$0" _build {} >"$STATE/build.log" 2>&1 || true
+  grep '^FAIL' "$STATE/build.log" | tee "$STATE/failures.txt" || true
+  install_all "$STATE/build.log"
+}
+
+list_apps() {
+  require_udid
+  xcrun simctl listapps "$UDID" 2>/dev/null | plutil -convert json -o - - 2>/dev/null |
+    jq -r 'to_entries[] | select(.key | startswith("com.apple") | not)
+      | [.value.CFBundleDisplayName // .value.CFBundleName // "?", .key,
+         .value.CFBundleShortVersionString, .value.CFBundleVersion] | @tsv' 2>/dev/null |
+    sort | awk -F '\t' '{ printf "%-24s %-32s %s (%s)\n", $1, $2, $3, $4 }'
+}
+
+case "${1:-}" in
+  _build) shift; require_udid; build_one "$1" ;;
+  open) boot; open -a Simulator --args -CurrentDeviceUDID "$UDID"; echo "$SIM_NAME is running ($UDID)" ;;
+  refresh) shift; refresh "$@" ;;
+  list) list_apps ;;
+  apps) printf '%s\n' "${APPS[@]}" | cut -d'|' -f1 ;;
+  logs)
+    require_udid
+    boot
+    exec xcrun simctl launch --console-pty "$UDID" "${2:?usage: duo-sim logs <bundle-id>}"
+    ;;
+  reset)
+    require_udid
+    xcrun simctl shutdown "$UDID" 2>/dev/null || true
+    xcrun simctl erase "$UDID"
+    shift
+    refresh "$@"
+    ;;
+  ""|-h|--help) usage 0 ;;
+  *) usage 1 ;;
+esac
