@@ -48,6 +48,7 @@ sync_file .local/bin/rc-tui-feed-sync
 echo "LaunchAgents:"
 sync_file Library/LaunchAgents/digital.twisted.noTunes.autostart.plist
 sync_file Library/LaunchAgents/com.marcus.rc-tui-feed-sync.plist
+sync_file Library/LaunchAgents/com.marcus.simslim-watch.plist
 
 echo ""
 echo "Regenerating Brewfile..."
